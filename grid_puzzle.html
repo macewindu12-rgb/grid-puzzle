@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+<meta charset="UTF-8" />
+<title>Rail Tokens – Free Stop Anywhere (Full + Block Shake)</title>
+<style>
+  body{
+    margin:0;
+    height:100vh;
+    display:flex;
+    background:#171717;
+    font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  }
+  #wrap{
+    flex:1;
+    display:flex;
+    justify-content:center;
+    align-items:center;
+    position:relative;
+  }
+  canvas{
+    background:#2b1a12;
+    border:2px solid #aa7744;
+  }
+  #side{
+    width:240px;
+    background:#0f0f0f;
+    border-left:2px solid #2a2a2a;
+    display:flex;
+    justify-content:center;
+    align-items:flex-start;
+    padding-top:22px;
+    box-sizing:border-box;
+  }
+  #pattern{
+    width:200px;
+    height:200px;
+    border:1px solid rgba(255,255,255,.12);
+    border-radius:14px;
+    background:#0b0b0b;
+  }
+  #win{
+    position:absolute;
+    inset:0;
+    display:none;
+    justify-content:center;
+    align-items:center;
+    background:rgba(0,0,0,.86);
+    color:#eee;
+  }
+  #win .card{
+    padding:18px 20px;
+    border:1px solid rgba(255,255,255,.18);
+    border-radius:14px;
+    background:rgba(20,20,20,.88);
+    box-shadow:0 12px 40px rgba(0,0,0,.6);
+    font-size:22px;
+    letter-spacing:1px;
+    text-align:center;
+  }
+  #win button{
+    margin-top:12px;
+    width:100%;
+    padding:8px 10px;
+    border-radius:10px;
+    border:1px solid rgba(255,255,255,.18);
+    background:#2a2a2a;
+    color:#eee;
+    cursor:pointer;
+    font-size:14px;
+  }
+  #win button:hover{ background:#333; }
+</style>
+</head>
+<body>
+
+<div id="wrap">
+  <canvas id="cv" width="760" height="600"></canvas>
+
+  <div id="win">
+    <div class="card">
+      СХЕМАТА Е СТАБИЛИЗИРАНА
+      <button id="resetBtn">Reset</button>
+    </div>
+  </div>
+</div>
+
+<div id="side">
+  <canvas id="pattern" width="200" height="200"></canvas>
+</div>
+
+<script>
+/* ===================== CONFIG ===================== */
+const COLORS = { A:"#ff5555", B:"#55ff55", C:"#5599ff" };
+const EDGE_COL = "#aa7744";
+const EDGE_DIM = "#6a4a2a";
+const NODE_BG  = "#3a2a22";
+
+const PAINT_NODE_R = 10;     // paintable nodes
+const START_NODE_R = 16;     // starts are bigger hollow rings
+const TOKEN_R = 18;          // tokens bigger than nodes
+
+const PICK_R  = 28;
+const END_EPS = 0.03;
+
+// spacing so tokens don't overlap on the same edge
+const TOKEN_GAP_PX = 6;
+
+// microUX shake
+const SHAKE_TIME = 0.18;      // seconds
+const SHAKE_PX   = 3.2;       // amplitude
+
+/* ===================== CANVAS ===================== */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const pat = document.getElementById("pattern");
+const pctx = pat.getContext("2d");
+const winOverlay = document.getElementById("win");
+const resetBtn = document.getElementById("resetBtn");
+let won = false;
+
+/* ===================== GRAPH (CLEAN) ===================== */
+const nodes = [
+  { id:"A", x:380, y:80,  start:true, startColor:"A", paint:null },
+  { id:"B", x:140, y:300, start:true, startColor:"B", paint:null },
+  { id:"C", x:380, y:520, start:true, startColor:"C", paint:null },
+
+  { id:"X", x:380, y:300, start:false, paint:null },
+  { id:"L", x:260, y:430, start:false, paint:null },
+  { id:"R", x:600, y:300, start:false, paint:null }
+];
+
+const edges = [
+  ["A","X"],
+  ["B","X"],
+  ["C","X"],
+  ["X","L"],
+  ["X","R"]
+];
+
+const byId = (id)=>nodes.find(n=>n.id===id);
+
+function neighbors(nodeId){
+  const out = [];
+  for (const [a,b] of edges){
+    if(a===nodeId) out.push(b);
+    else if(b===nodeId) out.push(a);
+  }
+  return out;
+}
+function edgeKey(a,b){ return a < b ? `${a}|${b}` : `${b}|${a}`; }
+
+/* ===================== TOKENS ===================== */
+const tokens = [
+  { id:"TA", color:"A", state:"node", atNode:"A", edge:null, u:0, dragging:false, shakeT:0 },
+  { id:"TB", color:"B", state:"node", atNode:"B", edge:null, u:0, dragging:false, shakeT:0 },
+  { id:"TC", color:"C", state:"node", atNode:"C", edge:null, u:0, dragging:false, shakeT:0 }
+];
+
+function tokenPos(tk){
+  if(tk.state === "node"){
+    const n = byId(tk.atNode);
+    return {x:n.x, y:n.y};
+  }
+  const a = byId(tk.edge.from);
+  const b = byId(tk.edge.to);
+  return { x: a.x + (b.x-a.x)*tk.u, y: a.y + (b.y-a.y)*tk.u };
+}
+
+function isNodeOccupied(nodeId, exceptToken){
+  return tokens.some(t => t !== exceptToken && t.state==="node" && t.atNode===nodeId);
+}
+
+/* ===================== GEOMETRY ===================== */
+function clamp(v,a,b){ return Math.max(a, Math.min(b,v)); }
+
+function projectU(edge, px, py){
+  const a = byId(edge.from), b = byId(edge.to);
+  const vx=b.x-a.x, vy=b.y-a.y;
+  const wx=px-a.x, wy=py-a.y;
+  const l2=vx*vx+vy*vy || 1;
+  return clamp((wx*vx+wy*vy)/l2, 0, 1);
+}
+
+function edgeLength(edge){
+  const a = byId(edge.from), b = byId(edge.to);
+  return Math.hypot(b.x-a.x, b.y-a.y) || 1;
+}
+
+/* ✅ CHANGE #1: do NOT skip occupied destination when choosing neighbor.
+   We allow moving toward an occupied node; the token will stop near the endpoint.
+*/
+function chooseNeighborByDirection(fromId, px, py){
+  const from = byId(fromId);
+  const mx = px-from.x, my = py-from.y;
+  const mLen = Math.hypot(mx,my);
+  if(mLen < 8) return null;
+  const mdx = mx/mLen, mdy = my/mLen;
+
+  let best=null, bestScore=-Infinity;
+  for(const nbId of neighbors(fromId)){
+    const nb = byId(nbId);
+    const ex=nb.x-from.x, ey=nb.y-from.y;
+    const eLen = Math.hypot(ex,ey) || 1;
+    const score = (ex/eLen)*mdx + (ey/eLen)*mdy;
+    if(score > bestScore){
+      bestScore = score;
+      best = nbId;
+    }
+  }
+  if(bestScore < 0.2) return null;
+  return best;
+}
+
+/* ===================== PAINT + WIN ===================== */
+function maybePaintNode(nodeId, color){
+  const n = byId(nodeId);
+  if(!n || n.start) return;
+  if(n.paint === color) return;
+  n.paint = color;
+}
+
+function checkWin(){
+  const L = byId("L"), X = byId("X"), R = byId("R");
+  if(L.paint==="A" && X.paint==="B" && R.paint==="C"){
+    won = true;
+    winOverlay.style.display="flex";
+  }
+}
+
+/* ===================== SIDE PATTERN (IMAGE ONLY) ===================== */
+function drawPattern(){
+  pctx.clearRect(0,0,pat.width,pat.height);
+  pctx.fillStyle="#0b0b0b";
+  pctx.fillRect(0,0,pat.width,pat.height);
+
+  const posL = {x:70,  y:130};
+  const posX = {x:100, y:90};
+  const posR = {x:140, y:90};
+
+  pctx.strokeStyle="rgba(255,255,255,0.10)";
+  pctx.lineWidth=5;
+  pctx.beginPath();
+  pctx.moveTo(posX.x,posX.y); pctx.lineTo(posL.x,posL.y);
+  pctx.moveTo(posX.x,posX.y); pctx.lineTo(posR.x,posR.y);
+  pctx.stroke();
+
+  drawPatNode(posL.x,posL.y, COLORS.A);
+  drawPatNode(posX.x,posX.y, COLORS.B);
+  drawPatNode(posR.x,posR.y, COLORS.C);
+}
+function drawPatNode(x,y,color){
+  pctx.beginPath();
+  pctx.arc(x,y,18,0,Math.PI*2);
+  pctx.fillStyle=color;
+  pctx.fill();
+  pctx.strokeStyle="rgba(255,255,255,0.35)";
+  pctx.lineWidth=2;
+  pctx.stroke();
+}
+
+/* ===================== COLLISION ON SAME EDGE ===================== */
+function enforceEdgeSpacing(){
+  const groups = new Map();
+  for(const tk of tokens){
+    if(tk.state === "edge"){
+      const k = edgeKey(tk.edge.from, tk.edge.to);
+      if(!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(tk);
+    }
+  }
+
+  for(const [k, list] of groups.entries()){
+    if(list.length < 2) continue;
+
+    const [n1,n2] = k.split("|");
+    const canonFrom = n1, canonTo = n2;
+    const len = edgeLength({from:canonFrom, to:canonTo});
+    const minSepU = (2*TOKEN_R + TOKEN_GAP_PX) / len;
+
+    const mapped = list.map(tk=>{
+      const forward = (tk.edge.from === canonFrom && tk.edge.to === canonTo);
+      const u0 = forward ? tk.u : (1 - tk.u);
+      return { tk, u0, forward };
+    }).sort((a,b)=>a.u0-b.u0);
+
+    for(let i=1;i<mapped.length;i++){
+      const prev = mapped[i-1];
+      const cur  = mapped[i];
+      if(cur.u0 - prev.u0 < minSepU){
+        cur.u0 = prev.u0 + minSepU;
+      }
+    }
+
+    for(const m of mapped){
+      m.u0 = clamp(m.u0, 0, 1);
+      m.tk.u = m.forward ? m.u0 : (1 - m.u0);
+    }
+  }
+}
+
+/* ===================== NODE ENTRY (with block-stop + shake) ===================== */
+function triggerShake(tk){
+  tk.shakeT = SHAKE_TIME;
+}
+
+function tryEnterNodeIfClose(tk){
+  if(tk.state !== "edge") return;
+
+  // near from end
+  if(tk.u <= END_EPS){
+    const dest = tk.edge.from;
+    if(isNodeOccupied(dest, tk)) {
+      if(tk.u < END_EPS) tk.u = END_EPS;
+      triggerShake(tk);
+      return;
+    }
+    tk.state = "node";
+    tk.atNode = dest;
+    tk.edge = null;
+    tk.u = 0;
+    maybePaintNode(dest, tk.color);
+    checkWin();
+    return;
+  }
+
+  // near to end
+  if(tk.u >= 1 - END_EPS){
+    const dest = tk.edge.to;
+    if(isNodeOccupied(dest, tk)) {
+      if(tk.u > 1 - END_EPS) tk.u = 1 - END_EPS;
+      triggerShake(tk);
+      return;
+    }
+    tk.state = "node";
+    tk.atNode = dest;
+    tk.edge = null;
+    tk.u = 0;
+    maybePaintNode(dest, tk.color);
+    checkWin();
+    return;
+  }
+}
+
+/* ===================== INPUT ===================== */
+let mouseX=0, mouseY=0;
+let activeToken=null;
+let isMouseDown=false;
+
+cv.addEventListener("mousedown", (e)=>{
+  if(won) return;
+  const r=cv.getBoundingClientRect();
+  mouseX=e.clientX-r.left;
+  mouseY=e.clientY-r.top;
+  isMouseDown=true;
+
+  activeToken = pickToken(mouseX, mouseY);
+  if(activeToken){
+    activeToken.dragging = true;
+  }
+});
+
+cv.addEventListener("mousemove", (e)=>{
+  const r=cv.getBoundingClientRect();
+  mouseX=e.clientX-r.left;
+  mouseY=e.clientY-r.top;
+
+  if(!isMouseDown || !activeToken || won) return;
+
+  // from node -> choose edge by direction
+  if(activeToken.state === "node"){
+    const next = chooseNeighborByDirection(activeToken.atNode, mouseX, mouseY);
+    if(!next) return;
+
+    activeToken.edge = { from: activeToken.atNode, to: next };
+    activeToken.atNode = null;
+    activeToken.state = "edge";
+    activeToken.u = projectU(activeToken.edge, mouseX, mouseY);
+    return;
+  }
+
+  // on edge -> update u by projection
+  if(activeToken.state === "edge"){
+    activeToken.u = projectU(activeToken.edge, mouseX, mouseY);
+  }
+});
+
+cv.addEventListener("mouseup", ()=>{
+  isMouseDown=false;
+  if(activeToken){
+    activeToken.dragging = false;
+  }
+  activeToken = null;
+});
+
+/* ===================== PICK TOKEN ===================== */
+function pickToken(px,py){
+  let best=null, bestD=Infinity;
+  for(const tk of tokens){
+    const p = tokenPos(tk);
+    const d = Math.hypot(p.x-px, p.y-py);
+    if(d <= PICK_R && d < bestD){
+      bestD=d; best=tk;
+    }
+  }
+  return best;
+}
+
+/* ===================== UPDATE + DRAW ===================== */
+function update(dt){
+  if(won) return;
+
+  enforceEdgeSpacing();
+
+  for(const tk of tokens){
+    tryEnterNodeIfClose(tk);
+    if(tk.shakeT > 0){
+      tk.shakeT = Math.max(0, tk.shakeT - dt);
+    }
+  }
+}
+
+function drawStartNode(n){
+  ctx.beginPath();
+  ctx.arc(n.x,n.y,START_NODE_R,0,Math.PI*2);
+  ctx.fillStyle = "rgba(255,255,255,0.06)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.55)";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // tiny tint hint
+  ctx.beginPath();
+  ctx.arc(n.x,n.y,START_NODE_R+1, -Math.PI*0.15, Math.PI*0.15);
+  ctx.strokeStyle = COLORS[n.startColor];
+  ctx.lineWidth = 3;
+  ctx.stroke();
+}
+
+function drawPaintNode(n){
+  // glow when painted (under token)
+  if(n.paint){
+    ctx.save();
+    ctx.shadowColor = COLORS[n.paint];
+    ctx.shadowBlur = 18;
+    ctx.fillStyle = COLORS[n.paint];
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, PAINT_NODE_R, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = COLORS[n.paint];
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, PAINT_NODE_R + 10, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.beginPath();
+  ctx.arc(n.x,n.y,PAINT_NODE_R,0,Math.PI*2);
+  ctx.fillStyle = n.paint ? COLORS[n.paint] : NODE_BG;
+  ctx.fill();
+}
+
+function draw(){
+  ctx.clearRect(0,0,cv.width,cv.height);
+
+  // edges
+  ctx.strokeStyle = won ? EDGE_DIM : EDGE_COL;
+  ctx.lineWidth = 6;
+  for(const [aId,bId] of edges){
+    const a = byId(aId), b = byId(bId);
+    ctx.beginPath();
+    ctx.moveTo(a.x,a.y);
+    ctx.lineTo(b.x,b.y);
+    ctx.stroke();
+  }
+
+  // nodes
+  for(const n of nodes){
+    if(n.start) drawStartNode(n);
+    else drawPaintNode(n);
+  }
+
+  // tokens
+  for(const tk of tokens){
+    const p = tokenPos(tk);
+
+    // micro shake if blocked
+    let sx = 0, sy = 0;
+    if(tk.shakeT > 0){
+      const phase = (1 - tk.shakeT / SHAKE_TIME) * Math.PI * 10;
+      const amp = SHAKE_PX * (tk.shakeT / SHAKE_TIME);
+      // shake perpendicular-ish (simple screen shake)
+      sx = Math.sin(phase) * amp;
+      sy = Math.cos(phase) * amp * 0.35;
+    }
+
+    ctx.beginPath();
+    ctx.arc(p.x+sx,p.y+sy,TOKEN_R,0,Math.PI*2);
+    ctx.fillStyle = COLORS[tk.color];
+    ctx.globalAlpha = (tk === activeToken && isMouseDown) ? 1 : 0.95;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle="rgba(0,0,0,0.35)";
+    ctx.lineWidth=2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(p.x - 6 + sx, p.y - 6 + sy, 5, 0, Math.PI*2);
+    ctx.fillStyle="rgba(255,255,255,0.22)";
+    ctx.fill();
+  }
+}
+
+/* ===================== LOOP ===================== */
+let last = performance.now();
+function loop(ts){
+  const dt = Math.min(0.033, (ts-last)/1000);
+  last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* ===================== RESET ===================== */
+function reset(){
+  won = false;
+  winOverlay.style.display="none";
+  for(const n of nodes){
+    if(!n.start) n.paint = null;
+  }
+  tokens[0].color="A"; tokens[0].state="node"; tokens[0].atNode="A"; tokens[0].edge=null; tokens[0].u=0; tokens[0].dragging=false; tokens[0].shakeT=0;
+  tokens[1].color="B"; tokens[1].state="node"; tokens[1].atNode="B"; tokens[1].edge=null; tokens[1].u=0; tokens[1].dragging=false; tokens[1].shakeT=0;
+  tokens[2].color="C"; tokens[2].state="node"; tokens[2].atNode="C"; tokens[2].edge=null; tokens[2].u=0; tokens[2].dragging=false; tokens[2].shakeT=0;
+}
+resetBtn.addEventListener("click", reset);
+
+/* init */
+drawPattern();
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
